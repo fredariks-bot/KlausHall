@@ -4,11 +4,42 @@
 #include <vector>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
 
 namespace
 {
 constexpr float kPi = juce::MathConstants<float>::pi;
 constexpr float kTwoPi = juce::MathConstants<float>::twoPi;
+
+class EnvelopeFollower
+{
+public:
+    void prepare(double sampleRate, float attackMs = 8.0f, float releaseMs = 220.0f) noexcept
+    {
+        const double sr = std::max(1.0, sampleRate);
+        attackCoeff = std::exp(-1.0f / (std::max(0.5f, attackMs) * 0.001f * static_cast<float>(sr)));
+        releaseCoeff = std::exp(-1.0f / (std::max(1.0f, releaseMs) * 0.001f * static_cast<float>(sr)));
+        env = 0.0f;
+    }
+
+    void reset() noexcept
+    {
+        env = 0.0f;
+    }
+
+    float process(float x) noexcept
+    {
+        const float rect = std::abs(x);
+        const float coeff = (rect > env) ? attackCoeff : releaseCoeff;
+        env = coeff * env + (1.0f - coeff) * rect;
+        return env;
+    }
+
+private:
+    float attackCoeff = 0.99f;
+    float releaseCoeff = 0.9995f;
+    float env = 0.0f;
+};
 
 class ModulatedDelayLine
 {
@@ -49,7 +80,6 @@ public:
         const float y1  = buffer[idx1];
         const float y2  = buffer[idx2];
 
-        // 4-Punkt-, 3.-Ordnung-Hermite-Interpolation
         const float c0 = y0;
         const float c1 = 0.5f * (y1 - ym1);
         const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
@@ -79,7 +109,6 @@ private:
     size_t writeIndex = 0;
 };
 
-// Doppel-Grain Oktav-Pitch-Shifter (+1 Oktave = Faktor 2.0) fuer weichen Shimmer im Feedback
 class ShimmerOctaveUp
 {
 public:
@@ -121,7 +150,6 @@ public:
         const float sA = readGrain(phaseA);
         const float sB = readGrain(phaseB);
 
-        // Hann-Fenster mit phaseB = phaseA + 0.5 ergibt konstante Ueberblend-Summe
         const float wA = 0.5f * (1.0f - std::cos(kTwoPi * phaseA));
         const float wB = 0.5f * (1.0f - std::cos(kTwoPi * phaseB));
 
@@ -232,6 +260,10 @@ public:
         sr = std::max(1.0, sampleRate);
         constexpr double rampSec = 0.025;
 
+        duckEnv.prepare(sr, 8.0f, 220.0f);
+        duckAmountSmoothed.reset(sr, rampSec);
+        duckAmountSmoothed.setCurrentAndTargetValue(0.0f);
+
         preDelay.prepare(sr, 0.300f);
         preDelaySamplesSmoothed.reset(sr, rampSec);
         preDelaySamplesSmoothed.setCurrentAndTargetValue(0.020f * static_cast<float>(sr));
@@ -288,6 +320,7 @@ public:
 
     void reset()
     {
+        duckEnv.reset();
         preDelay.clear();
         for (size_t i = 0; i < 4; ++i)
         {
@@ -301,11 +334,13 @@ public:
         apR1.clear();
         apR2.clear();
         lastLowCutHz = -1.0f;
+        meterDuckGain.store(1.0f, std::memory_order_relaxed);
+        meterWetLevel.store(0.0f, std::memory_order_relaxed);
     }
 
     void setParameters(float decaySeconds, float preDelayMs, float damping, float lowCutHz,
                        float shimmerAmount, float modDepth, bool freezeActive, float width,
-                       float mix, float outputDb) noexcept
+                       float duckAmount, float mix, float outputDb) noexcept
     {
         const float clampedDecay = std::clamp(decaySeconds, 0.5f, 30.0f);
         const float targetPreDelay = std::clamp(preDelayMs * 0.001f * static_cast<float>(sr),
@@ -316,6 +351,7 @@ public:
         const float targetShimmer = std::clamp(shimmerAmount, 0.0f, 1.0f) * shimmerScale;
         const float targetMod = std::clamp(modDepth, 0.0f, 1.0f) * (0.0022f * static_cast<float>(sr));
         const float targetWidth = std::clamp(width, 0.0f, 2.0f);
+        const float targetDuck = std::clamp(duckAmount, 0.0f, 1.0f);
         const float targetMix = std::clamp(mix, 0.0f, 1.0f);
         const float clampedOutputDb = std::clamp(outputDb, -24.0f, 12.0f);
         const float targetOutputGain = juce::Decibels::decibelsToGain(clampedOutputDb);
@@ -326,6 +362,7 @@ public:
         modAmountSamplesSmoothed.setTargetValue(targetMod);
         inputScaleSmoothed.setTargetValue(freezeActive ? 0.0f : 1.0f);
         stereoWidthSmoothed.setTargetValue(targetWidth);
+        duckAmountSmoothed.setTargetValue(targetDuck);
         dryWetSmoothed.setTargetValue(targetMix);
         outputGainSmoothed.setTargetValue(targetOutputGain);
 
@@ -361,6 +398,8 @@ public:
         float* rightPtr = (numCh > 1) ? buffer.getWritePointer(1) : nullptr;
 
         constexpr float wetMakeupGain = 2.4f;
+        float minDuckGain = 1.0f;
+        float peakWet = 0.0f;
 
         for (int n = 0; n < numSamples; ++n)
         {
@@ -371,6 +410,7 @@ public:
             const float currentMod      = modAmountSamplesSmoothed.getNextValue();
             const float currentInScale  = inputScaleSmoothed.getNextValue();
             const float currentWidth    = stereoWidthSmoothed.getNextValue();
+            const float currentDuck     = duckAmountSmoothed.getNextValue();
             const float currentMix      = dryWetSmoothed.getNextValue();
             const float currentOutGain  = outputGainSmoothed.getNextValue();
 
@@ -384,6 +424,11 @@ public:
             const float dryL = leftPtr[n];
             const float dryR = (rightPtr != nullptr) ? rightPtr[n] : dryL;
             const float monoIn = 0.5f * (dryL + dryR);
+
+            const float envLevel = duckEnv.process(monoIn);
+            const float duckNorm = std::clamp((envLevel - 0.015f) / 0.25f, 0.0f, 1.0f);
+            const float duckGain = std::clamp(1.0f - currentDuck * duckNorm * 0.85f, 0.10f, 1.0f);
+            minDuckGain = std::min(minDuckGain, duckGain);
 
             preDelay.pushSample(monoIn);
             const float delayedIn = preDelay.readDelaySamples(currentPreDelay) * currentInScale;
@@ -399,7 +444,6 @@ public:
                 readVals[i] = fdnLines[i].readDelaySamples(baseDelaySamples[i] + modOffset);
             }
 
-            // 4x4 Hadamard-Mischung
             const float h0 = 0.5f * (readVals[0] + readVals[1] + readVals[2] + readVals[3]);
             const float h1 = 0.5f * (readVals[0] - readVals[1] + readVals[2] - readVals[3]);
             const float h2 = 0.5f * (readVals[0] + readVals[1] - readVals[2] - readVals[3]);
@@ -410,7 +454,6 @@ public:
             for (size_t i = 0; i < 4; ++i)
             {
                 const float currentGain = channelGainSmoothed[i].getNextValue();
-
                 const float cut = lowCutFilters[i].process(mixed[i]);
 
                 float fbSignal = cut;
@@ -426,8 +469,10 @@ public:
                 fdnLines[i].pushSample(std::tanh(fb));
             }
 
-            float wetL = apL2.process(apL1.process(0.5f * (readVals[0] + readVals[2]))) * wetMakeupGain;
-            float wetR = apR2.process(apR1.process(0.5f * (readVals[1] + readVals[3]))) * wetMakeupGain;
+            float wetL = apL2.process(apL1.process(0.5f * (readVals[0] + readVals[2]))) * wetMakeupGain * duckGain;
+            float wetR = apR2.process(apR1.process(0.5f * (readVals[1] + readVals[3]))) * wetMakeupGain * duckGain;
+
+            peakWet = std::max(peakWet, std::max(std::abs(wetL), std::abs(wetR)));
 
             const float mid = 0.5f * (wetL + wetR);
             const float side = 0.5f * (wetL - wetR) * currentWidth;
@@ -438,12 +483,23 @@ public:
             if (rightPtr != nullptr)
                 rightPtr[n] = ((1.0f - currentMix) * dryR + currentMix * wetR) * currentOutGain;
         }
+
+        meterDuckGain.store(minDuckGain, std::memory_order_relaxed);
+        meterWetLevel.store(std::clamp(peakWet, 0.0f, 1.5f), std::memory_order_relaxed);
     }
+
+    float getDuckGainMeter() const noexcept { return meterDuckGain.load(std::memory_order_relaxed); }
+    float getWetLevelMeter() const noexcept { return meterWetLevel.load(std::memory_order_relaxed); }
 
 private:
     double sr = 44100.0;
     float lastLowCutHz = -1.0f;
 
+    std::atomic<float> meterDuckGain { 1.0f };
+    std::atomic<float> meterWetLevel { 0.0f };
+
+    EnvelopeFollower duckEnv;
+    SmoothedFloat duckAmountSmoothed;
     SmoothedFloat preDelaySamplesSmoothed;
     SmoothedFloat lpFeedbackAlphaSmoothed;
     SmoothedFloat lowCutHzSmoothed;
@@ -500,6 +556,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
         juce::NormalisableRange<float>(0.0f, 2.0f, 0.01f), 1.15f));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID { "duck", 1 }, "Duck",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.0f));
+
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID { "mix", 1 }, "Mix",
         juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.45f));
 
@@ -512,191 +572,68 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
 
     return { params.begin(), params.end() };
 }
-} // namespace
 
-class LongHallReverbEditor : public juce::AudioProcessorEditor
+// ==============================================================================
+// Fotorealistisches Studio-Hardware LookAndFeel (gebuerstetes Alu & Rändel-Potis)
+// ==============================================================================
+class PhotorealisticHardwareLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
-    LongHallReverbEditor(juce::AudioProcessor& p, juce::AudioProcessorValueTreeState& state)
-        : AudioProcessorEditor(&p), apvts(state)
+    PhotorealisticHardwareLookAndFeel()
     {
-        freezeButton.setButtonText("FREEZE");
-        freezeButton.setClickingTogglesState(true);
-        freezeButton.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff2563eb));
-        addAndMakeVisible(freezeButton);
-        freezeAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "freeze", freezeButton);
-
-        setupSlider(decaySlider, decayLabel, "Decay (s)", "decay");
-        setupSlider(preDelaySlider, preDelayLabel, "Pre-Delay", "predelay");
-        setupSlider(dampingSlider, dampingLabel, "Damping", "damping");
-        setupSlider(lowCutSlider, lowCutLabel, "Low-Cut", "lowcut");
-        setupSlider(shimmerSlider, shimmerLabel, "Shimmer", "shimmer");
-        setupSlider(modSlider, modLabel, "Modulation", "mod");
-        setupSlider(widthSlider, widthLabel, "Width", "width");
-        setupSlider(mixSlider, mixLabel, "Mix", "mix");
-        setupSlider(outputSlider, outputLabel, "Output (dB)", "output");
-
-        setResizable(true, true);
-        setResizeLimits(720, 250, 1560, 520);
-        setSize(940, 300);
+        setColour(juce::Label::textColourId, juce::Colour(0xffd7dce4));
+        setColour(juce::Slider::textBoxTextColourId, juce::Colour(0xff67e8f9));
+        setColour(juce::Slider::textBoxBackgroundColourId, juce::Colour(0xff0b0e12));
+        setColour(juce::Slider::textBoxOutlineColourId, juce::Colour(0xff2c333f));
     }
 
-    void paint(juce::Graphics& g) override
+    void drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height,
+                          float sliderPosProportional, float rotaryStartAngle,
+                          float rotaryEndAngle, juce::Slider&) override
     {
-        g.fillAll(juce::Colour(0xff14161a));
+        const auto bounds = juce::Rectangle<float>(static_cast<float>(x), static_cast<float>(y),
+                                                   static_cast<float>(width), static_cast<float>(height)).reduced(4.0f);
+        const float radius = std::min(bounds.getWidth(), bounds.getHeight()) * 0.44f;
+        if (radius <= 6.0f)
+            return;
 
-        g.setColour(juce::Colour(0xff1e2229));
-        g.fillRect(0, 0, getWidth(), 44);
+        const auto centre = bounds.getCentre();
+        const float angle = rotaryStartAngle + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
 
-        g.setColour(juce::Colours::white);
-        g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
-        g.drawText("LONG HALL REVERB  -  FDN 30s", 18, 0, getWidth() - 160, 44, juce::Justification::centredLeft);
-    }
-
-    void resized() override
-    {
-        auto topBar = getLocalBounds().removeFromTop(44);
-        freezeButton.setBounds(topBar.removeFromRight(104).reduced(10, 8));
-
-        auto area = getLocalBounds().reduced(16);
-        area.removeFromTop(38);
-
-        const int cols = 9;
-        const int colW = area.getWidth() / cols;
-
-        struct Entry { juce::Slider* s; juce::Label* l; };
-        std::array<Entry, 9> entries {{
-            { &decaySlider,    &decayLabel },
-            { &preDelaySlider, &preDelayLabel },
-            { &dampingSlider,  &dampingLabel },
-            { &lowCutSlider,   &lowCutLabel },
-            { &shimmerSlider,  &shimmerLabel },
-            { &modSlider,      &modLabel },
-            { &widthSlider,    &widthLabel },
-            { &mixSlider,      &mixLabel },
-            { &outputSlider,   &outputLabel }
-        }};
-
-        for (int i = 0; i < cols; ++i)
+        // 1. Skalenpunkte und aktiver Lichtbogen um den Regler
+        const float arcRadius = radius + 6.5f;
+        const int numTicks = 15;
+        for (int i = 0; i < numTicks; ++i)
         {
-            auto col = area.removeFromLeft(colW).reduced(4);
-            entries[static_cast<size_t>(i)].l->setBounds(col.removeFromTop(24));
-            entries[static_cast<size_t>(i)].s->setBounds(col);
+            const float norm = static_cast<float>(i) / static_cast<float>(numTicks - 1);
+            const float tickAngle = rotaryStartAngle + norm * (rotaryEndAngle - rotaryStartAngle);
+            const float sinA = std::sin(tickAngle);
+            const float cosA = -std::cos(tickAngle);
+
+            const bool isMajor = (i == 0 || i == numTicks / 2 || i == numTicks - 1);
+            const float rIn = arcRadius - (isMajor ? 2.2f : 1.0f);
+            const float rOut = arcRadius + (isMajor ? 2.2f : 1.0f);
+
+            g.setColour(norm <= sliderPosProportional
+                            ? juce::Colour(0xff38bdf8).withAlpha(0.95f)
+                            : juce::Colour(0xff525a66).withAlpha(0.65f));
+            g.drawLine(centre.x + sinA * rIn, centre.y + cosA * rIn,
+                       centre.x + sinA * rOut, centre.y + cosA * rOut, isMajor ? 1.8f : 1.1f);
         }
-    }
 
-private:
-    void setupSlider(juce::Slider& slider, juce::Label& label, const juce::String& title, const juce::String& paramId)
-    {
-        slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-        slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 68, 22);
-        addAndMakeVisible(slider);
+        // 2. Mehrschichtiger Schlagschatten auf der Frontplatte
+        for (int s = 4; s >= 1; --s)
+        {
+            const float offset = static_cast<float>(s) * 1.6f;
+            const float alpha = 0.14f * (5.0f - static_cast<float>(s));
+            g.setColour(juce::Colours::black.withAlpha(alpha));
+            g.fillEllipse(centre.x - radius + offset * 0.45f,
+                          centre.y - radius + offset,
+                          radius * 2.0f, radius * 2.0f);
+        }
 
-        label.setText(title, juce::dontSendNotification);
-        label.setJustificationType(juce::Justification::centred);
-        label.setColour(juce::Label::textColourId, juce::Colour(0xffcfd6e0));
-        addAndMakeVisible(label);
+        // 3. Dunkler Basis-Kragen & Rändelung (Knurling)
+        g.setColour(juce::Colour(0xff0d0f13));
+        g.fillEllipse(centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f);
 
-        attachments.push_back(std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, paramId, slider));
-    }
-
-    juce::AudioProcessorValueTreeState& apvts;
-    juce::TextButton freezeButton;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> freezeAttachment;
-
-    juce::Slider decaySlider, preDelaySlider, dampingSlider, lowCutSlider, shimmerSlider, modSlider, widthSlider, mixSlider, outputSlider;
-    juce::Label decayLabel, preDelayLabel, dampingLabel, lowCutLabel, shimmerLabel, modLabel, widthLabel, mixLabel, outputLabel;
-    std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>> attachments;
-};
-
-class LongHallReverbProcessor : public juce::AudioProcessor
-{
-public:
-    LongHallReverbProcessor()
-        : AudioProcessor(BusesProperties()
-            .withInput("Input", juce::AudioChannelSet::stereo(), true)
-            .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-          apvts(*this, nullptr, "Parameters", createParameterLayout())
-    {
-    }
-
-    const juce::String getName() const override { return "LongHallReverb"; }
-    bool acceptsMidi() const override { return false; }
-    bool producesMidi() const override { return false; }
-    bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 30.0; }
-
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
-    const juce::String getProgramName(int) override { return {}; }
-    void changeProgramName(int, const juce::String&) override {}
-
-    void prepareToPlay(double sampleRate, int samplesPerBlock) override
-    {
-        engine.prepare(sampleRate, samplesPerBlock);
-    }
-
-    void releaseResources() override
-    {
-        engine.reset();
-    }
-
-    bool isBusesLayoutSupported(const BusesLayout& layouts) const override
-    {
-        const auto& in = layouts.getMainInputChannelSet();
-        const auto& out = layouts.getMainOutputChannelSet();
-        if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
-            return false;
-        return in == out;
-    }
-
-    void processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
-    {
-        juce::ScopedNoDenormals noDenormals;
-
-        const float decay    = apvts.getRawParameterValue("decay")->load();
-        const float predelay = apvts.getRawParameterValue("predelay")->load();
-        const float damping  = apvts.getRawParameterValue("damping")->load();
-        const float lowcut   = apvts.getRawParameterValue("lowcut")->load();
-        const float shimmer  = apvts.getRawParameterValue("shimmer")->load();
-        const float mod      = apvts.getRawParameterValue("mod")->load();
-        const float width    = apvts.getRawParameterValue("width")->load();
-        const float mix      = apvts.getRawParameterValue("mix")->load();
-        const float outputDb = apvts.getRawParameterValue("output")->load();
-        const bool freeze    = apvts.getRawParameterValue("freeze")->load() > 0.5f;
-
-        engine.setParameters(decay, predelay, damping, lowcut, shimmer, mod, freeze, width, mix, outputDb);
-        engine.process(buffer);
-    }
-
-    juce::AudioProcessorEditor* createEditor() override
-    {
-        return new LongHallReverbEditor(*this, apvts);
-    }
-
-    bool hasEditor() const override { return true; }
-
-    void getStateInformation(juce::MemoryBlock& destData) override
-    {
-        auto state = apvts.copyState();
-        std::unique_ptr<juce::XmlElement> xml(state.createXml());
-        copyXmlToBinary(*xml, destData);
-    }
-
-    void setStateInformation(const void* data, int sizeInBytes) override
-    {
-        std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
-        if (xmlState != nullptr && xmlState->hasTagName(apvts.state.getType()))
-            apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
-    }
-
-private:
-    juce::AudioProcessorValueTreeState apvts;
-    LongHallEngine engine;
-};
-
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new LongHallReverbProcessor();
-}
+        const int knurlCount = 3
