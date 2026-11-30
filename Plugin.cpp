@@ -404,22 +404,4 @@ public:
         for (int n = 0; n < numSamples; ++n)
         {
             const float currentPreDelay = preDelaySamplesSmoothed.getNextValue();
-            const float currentAlpha    = lpFeedbackAlphaSmoothed.getNextValue();
-            const float currentLowCutHz = lowCutHzSmoothed.getNextValue();
-            const float currentShimmer  = shimmerMixSmoothed.getNextValue();
-            const float currentMod      = modAmountSamplesSmoothed.getNextValue();
-            const float currentInScale  = inputScaleSmoothed.getNextValue();
-            const float currentWidth    = stereoWidthSmoothed.getNextValue();
-            const float currentDuck     = duckAmountSmoothed.getNextValue();
-            const float currentMix      = dryWetSmoothed.getNextValue();
-            const float currentOutGain  = outputGainSmoothed.getNextValue();
-
-            if (std::abs(currentLowCutHz - lastLowCutHz) > 0.05f)
-            {
-                for (size_t i = 0; i < 4; ++i)
-                    lowCutFilters[i].setCutoff(sr, currentLowCutHz);
-                lastLowCutHz = currentLowCutHz;
-            }
-
-            const float dryL = leftPtr[n];
-            const float dryR = (rightPtr != nullptr)
+            const float currentAlpha    = lpFeedbackAlphaSm
