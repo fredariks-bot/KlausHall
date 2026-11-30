@@ -22,10 +22,7 @@ public:
         env = 0.0f;
     }
 
-    void reset() noexcept
-    {
-        env = 0.0f;
-    }
+    void reset() noexcept { env = 0.0f; }
 
     float process(float x) noexcept
     {
@@ -53,10 +50,7 @@ public:
         clear();
     }
 
-    void clear()
-    {
-        std::fill(buffer.begin(), buffer.end(), 0.0f);
-    }
+    void clear() { std::fill(buffer.begin(), buffer.end(), 0.0f); }
 
     void pushSample(float sample) noexcept
     {
@@ -72,19 +66,17 @@ public:
         const size_t idxm1 = (idx0 + n - 1) % n;
         const size_t idx1 = (idx0 + 1) % n;
         const size_t idx2 = (idx0 + 2) % n;
-
         const float t = std::clamp(wrappedPos - floored, 0.0f, 1.0f);
 
         const float ym1 = buffer[idxm1];
-        const float y0  = buffer[idx0];
-        const float y1  = buffer[idx1];
-        const float y2  = buffer[idx2];
+        const float y0 = buffer[idx0];
+        const float y1 = buffer[idx1];
+        const float y2 = buffer[idx2];
 
         const float c0 = y0;
         const float c1 = 0.5f * (y1 - ym1);
         const float c2 = ym1 - 2.5f * y0 + 2.0f * y1 - 0.5f * y2;
         const float c3 = 0.5f * (y2 - ym1) + 1.5f * (y0 - y1);
-
         return ((c3 * t + c2) * t + c1) * t + c0;
     }
 
@@ -92,14 +84,12 @@ public:
     {
         const float maxD = static_cast<float>(buffer.size() - 4);
         const float clamped = std::clamp(delaySamples, 2.0f, std::max(2.0f, maxD));
-
         const float sizeF = static_cast<float>(buffer.size());
         float wrapped = std::fmod(static_cast<float>(writeIndex) - clamped, sizeF);
         if (wrapped < 0.0f)
             wrapped += sizeF;
         if (wrapped >= sizeF)
             wrapped = 0.0f;
-
         return readAtWrapped(wrapped);
     }
 
@@ -117,11 +107,7 @@ public:
         sr = std::max(1.0, sampleRate);
         const int maxSamples = std::max(64, static_cast<int>(std::ceil(0.16 * sr)) + 16);
         ring.assign(static_cast<size_t>(maxSamples), 0.0f);
-        writePos = 0;
-
         grainLenSamples = std::max(128.0f, 0.048f * static_cast<float>(sr));
-        phaseA = 0.0f;
-        phaseB = 0.5f;
         reset();
     }
 
@@ -149,7 +135,6 @@ public:
 
         const float sA = readGrain(phaseA);
         const float sB = readGrain(phaseB);
-
         const float wA = 0.5f * (1.0f - std::cos(kTwoPi * phaseA));
         const float wB = 0.5f * (1.0f - std::cos(kTwoPi * phaseB));
 
@@ -163,7 +148,6 @@ private:
         const size_t n = ring.size();
         const float delay = 4.0f + (1.0f - phase) * grainLenSamples;
         const float sizeF = static_cast<float>(n);
-
         float wrapped = std::fmod(static_cast<float>(writePos) - delay, sizeF);
         if (wrapped < 0.0f)
             wrapped += sizeF;
@@ -174,7 +158,6 @@ private:
         const size_t idx0 = static_cast<size_t>(floored) % n;
         const size_t idx1 = (idx0 + 1) % n;
         const float frac = std::clamp(wrapped - floored, 0.0f, 1.0f);
-
         return ring[idx0] + frac * (ring[idx1] - ring[idx0]);
     }
 
@@ -229,10 +212,7 @@ public:
         clear();
     }
 
-    void clear()
-    {
-        std::fill(line.begin(), line.end(), 0.0f);
-    }
+    void clear() { std::fill(line.begin(), line.end(), 0.0f); }
 
     float process(float x) noexcept
     {
@@ -255,7 +235,7 @@ class LongHallEngine
 public:
     using SmoothedFloat = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;
 
-    void prepare(double sampleRate, int /*samplesPerBlock*/)
+    void prepare(double sampleRate, int)
     {
         sr = std::max(1.0, sampleRate);
         constexpr double rampSec = 0.025;
@@ -305,7 +285,6 @@ public:
             lfoInc[i] = kTwoPi * lfoRatesHz[i] / static_cast<float>(sr);
             lpState[i] = 0.0f;
             lowCutFilters[i].reset();
-
             channelGainSmoothed[i].reset(sr, rampSec);
             channelGainSmoothed[i].setCurrentAndTargetValue(0.92f);
         }
@@ -314,7 +293,6 @@ public:
         apL2.prepare(sr, 29.3f, 0.58f);
         apR1.prepare(sr, 17.9f, 0.62f);
         apR2.prepare(sr, 33.1f, 0.58f);
-
         reset();
     }
 
@@ -353,8 +331,7 @@ public:
         const float targetWidth = std::clamp(width, 0.0f, 2.0f);
         const float targetDuck = std::clamp(duckAmount, 0.0f, 1.0f);
         const float targetMix = std::clamp(mix, 0.0f, 1.0f);
-        const float clampedOutputDb = std::clamp(outputDb, -24.0f, 12.0f);
-        const float targetOutputGain = juce::Decibels::decibelsToGain(clampedOutputDb);
+        const float targetOutputGain = juce::Decibels::decibelsToGain(std::clamp(outputDb, -24.0f, 12.0f));
 
         preDelaySamplesSmoothed.setTargetValue(targetPreDelay);
         lowCutHzSmoothed.setTargetValue(clampedLowCut);
@@ -404,4 +381,41 @@ public:
         for (int n = 0; n < numSamples; ++n)
         {
             const float currentPreDelay = preDelaySamplesSmoothed.getNextValue();
-            const float currentAlpha    = lpFeedbackAlphaSm
+            const float currentAlpha = lpFeedbackAlphaSmoothed.getNextValue();
+            const float currentLowCutHz = lowCutHzSmoothed.getNextValue();
+            const float currentShimmer = shimmerMixSmoothed.getNextValue();
+            const float currentMod = modAmountSamplesSmoothed.getNextValue();
+            const float currentInScale = inputScaleSmoothed.getNextValue();
+            const float currentWidth = stereoWidthSmoothed.getNextValue();
+            const float currentDuck = duckAmountSmoothed.getNextValue();
+            const float currentMix = dryWetSmoothed.getNextValue();
+            const float currentOutGain = outputGainSmoothed.getNextValue();
+
+            if (std::abs(currentLowCutHz - lastLowCutHz) > 0.05f)
+            {
+                for (size_t i = 0; i < 4; ++i)
+                    lowCutFilters[i].setCutoff(sr, currentLowCutHz);
+                lastLowCutHz = currentLowCutHz;
+            }
+
+            const float dryL = leftPtr[n];
+            const float dryR = (rightPtr != nullptr) ? rightPtr[n] : dryL;
+            const float monoIn = 0.5f * (dryL + dryR);
+
+            const float envLevel = duckEnv.process(monoIn);
+            const float duckNorm = std::clamp((envLevel - 0.015f) / 0.25f, 0.0f, 1.0f);
+            const float duckGain = std::clamp(1.0f - currentDuck * duckNorm * 0.85f, 0.10f, 1.0f);
+            minDuckGain = std::min(minDuckGain, duckGain);
+
+            preDelay.pushSample(monoIn);
+            const float delayedIn = preDelay.readDelaySamples(currentPreDelay) * currentInScale;
+
+            std::array<float, 4> readVals {};
+            for (size_t i = 0; i < 4; ++i)
+            {
+                const float modOffset = std::sin(lfoPhase[i]) * currentMod;
+                lfoPhase[i] += lfoInc[i];
+                if (lfoPhase[i] >= kTwoPi)
+                    lfoPhase[i] -= kTwoPi;
+
+                readVals[i] = fdnLines[i].readDelaySamples(baseDelay
