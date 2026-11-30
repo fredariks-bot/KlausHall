@@ -573,9 +573,6 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
     return { params.begin(), params.end() };
 }
 
-// ==============================================================================
-// Fotorealistisches Studio-Hardware LookAndFeel (gebuerstetes Alu & Rändel-Potis)
-// ==============================================================================
 class PhotorealisticHardwareLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
@@ -600,7 +597,6 @@ public:
         const auto centre = bounds.getCentre();
         const float angle = rotaryStartAngle + sliderPosProportional * (rotaryEndAngle - rotaryStartAngle);
 
-        // 1. Skalenpunkte und aktiver Lichtbogen um den Regler
         const float arcRadius = radius + 6.5f;
         const int numTicks = 15;
         for (int i = 0; i < numTicks; ++i)
@@ -621,7 +617,6 @@ public:
                        centre.x + sinA * rOut, centre.y + cosA * rOut, isMajor ? 1.8f : 1.1f);
         }
 
-        // 2. Mehrschichtiger Schlagschatten auf der Frontplatte
         for (int s = 4; s >= 1; --s)
         {
             const float offset = static_cast<float>(s) * 1.6f;
@@ -632,8 +627,31 @@ public:
                           radius * 2.0f, radius * 2.0f);
         }
 
-        // 3. Dunkler Basis-Kragen & Rändelung (Knurling)
         g.setColour(juce::Colour(0xff0d0f13));
         g.fillEllipse(centre.x - radius, centre.y - radius, radius * 2.0f, radius * 2.0f);
 
-        const int knurlCount = 3
+        const int knurlCount = 36;
+        for (int k = 0; k < knurlCount; ++k)
+        {
+            const float ka = (kTwoPi * static_cast<float>(k)) / static_cast<float>(knurlCount) + angle * 0.25f;
+            const float light = 0.5f + 0.5f * std::cos(ka + 0.85f);
+            g.setColour(juce::Colour::fromFloatRGBA(0.28f + 0.35f * light,
+                                                    0.31f + 0.37f * light,
+                                                    0.36f + 0.40f * light, 0.9f));
+            const float x1 = centre.x + std::cos(ka) * (radius * 0.87f);
+            const float y1 = centre.y + std::sin(ka) * (radius * 0.87f);
+            const float x2 = centre.x + std::cos(ka) * (radius * 0.99f);
+            const float y2 = centre.y + std::sin(ka) * (radius * 0.99f);
+            g.drawLine(x1, y1, x2, y2, 1.35f);
+        }
+
+        const float capR = radius * 0.82f;
+        juce::ColourGradient metalGrad(juce::Colour(0xff6b7280), centre.x - capR * 0.65f, centre.y - capR * 0.75f,
+                                       juce::Colour(0xff181b20), centre.x + capR * 0.75f, centre.y + capR * 0.85f, false);
+        metalGrad.addColour(0.45, juce::Colour(0xff373d47));
+        g.setGradientFill(metalGrad);
+        g.fillEllipse(centre.x - capR, centre.y - capR, capR * 2.0f, capR * 2.0f);
+
+        g.setColour(juce::Colours::white.withAlpha(0.05f));
+        g.drawEllipse(centre.x - capR * 0.62f, centre.y - capR * 0.62f, capR * 1.24f, capR * 1.24f, 0.8f);
+        g.drawEllipse(centre.x - capR * 0.36f, centre.y - capR * 0.36f, capR * 0.72f, capR * 0.72f,
